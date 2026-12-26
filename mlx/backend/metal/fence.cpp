@@ -1,6 +1,9 @@
 // Copyright © 2024 Apple Inc.
 #include "mlx/fence.h"
 
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <optional>
 
 #include "mlx/backend/metal/device.h"
@@ -8,6 +11,17 @@
 #include "mlx/utils.h"
 
 namespace mlx::core {
+
+namespace {
+
+struct CoherentParams {
+  uint64_t nbytes;
+  uint64_t n_vec;
+  uint32_t head;
+  uint32_t pad;
+};
+
+} // namespace
 
 struct FenceImpl {
   FenceImpl(Stream stream) {
@@ -22,7 +36,7 @@ struct FenceImpl {
       event = std::make_unique<Event>(stream);
     } else {
       fence.emplace(allocator::malloc(sizeof(uint32_t)));
-      cpu_value()[0] = 0;
+      cpu_value()->store(0u, std::memory_order_relaxed);
     }
   }
 
@@ -57,7 +71,11 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   if (stream.device == Device::cpu) {
     scheduler::enqueue(stream, [fence_ = fence_, value]() mutable {
       auto& f = *static_cast<FenceImpl*>(fence_.get());
-      while (f.cpu_value()[0] < value) {
+      auto* slot = f.cpu_value();
+      while (slot->load(std::memory_order_acquire) < value) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+        asm volatile("yield" ::: "memory");
+#endif
       }
     });
     return;
@@ -98,7 +116,7 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   if (stream.device == Device::cpu) {
     scheduler::enqueue(stream, [fence_ = fence_, count = f.count]() mutable {
       auto& f = *static_cast<FenceImpl*>(fence_.get());
-      f.cpu_value()[0] = count;
+      f.cpu_value()->store(count, std::memory_order_release);
     });
     return f.count;
   }
@@ -106,16 +124,34 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& d = metal::device(stream.device);
   auto& compute_encoder = metal::get_command_encoder(stream);
 
-  // Launch input visibility kernels
-  if (cross_device) {
+  // Launch vectorized 128-bit input visibility flush before cross-device handoff.
+  const uint64_t nbytes =
+      static_cast<uint64_t>(x.data_size()) * static_cast<uint64_t>(x.itemsize());
+  if (cross_device && nbytes > 0) {
     auto kernel = d.get_kernel("input_coherent");
-    uint32_t nthreads = (x.data_size() * x.itemsize() + sizeof(uint32_t) - 1) /
-        sizeof(uint32_t);
-    MTL::Size group_dims = MTL::Size(1024, 1, 1);
-    MTL::Size grid_dims = MTL::Size((nthreads + 1024 - 1) / 1024, 1, 1);
+    const uint64_t byte_off = static_cast<uint64_t>(x.offset());
+    const uint32_t align_pad =
+        static_cast<uint32_t>((16ull - (byte_off & 15ull)) & 15ull);
+    const uint32_t head =
+        static_cast<uint32_t>(std::min<uint64_t>(nbytes, align_pad));
+    const uint64_t n_vec = (nbytes - head) >> 4;
+    // Keep buffer(1) strictly 16-byte aligned even when n_vec == 0 (never dereferenced).
+    const int64_t vec_offset = (n_vec > 0)
+        ? static_cast<int64_t>(head)
+        : -static_cast<int64_t>(byte_off & 15ull);
+    const CoherentParams params{nbytes, n_vec, head, 0u};
+
+    constexpr uint64_t kGroupSize = 1024ull;
+    constexpr uint64_t kMaxGroups = 65535ull;
+    const uint64_t active_threads = std::max<uint64_t>(1ull, n_vec);
+    const uint64_t groups = std::min<uint64_t>(
+        kMaxGroups, (active_threads + kGroupSize - 1ull) / kGroupSize);
+    MTL::Size group_dims = MTL::Size(kGroupSize, 1, 1);
+    MTL::Size grid_dims = MTL::Size(groups, 1, 1);
     compute_encoder.set_compute_pipeline_state(kernel);
     compute_encoder.set_input_array(x, 0);
-    compute_encoder.set_bytes(nthreads, 1);
+    compute_encoder.set_input_array(x, 1, vec_offset);
+    compute_encoder.set_bytes(params, 2);
     compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
   }
 
@@ -133,6 +169,15 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
 
   compute_encoder.get_command_buffer()->addCompletedHandler(
       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
+
+  // Flush cross-device producer work to the GPU immediately so a waiting CPU /
+  // RDMA communication stream overlaps subsequent host graph encoding instead
+  // of spinning on an uncommitted MTL::CommandBuffer until finalize().
+  if (cross_device) {
+    compute_encoder.end_encoding();
+    auto active = std::make_shared<scheduler::ActiveTask>(stream);
+    compute_encoder.commit([active]() { active->done(); });
+  }
   return f.count;
 }
 

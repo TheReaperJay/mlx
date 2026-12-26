@@ -389,3 +389,50 @@ TEST_CASE("test cross stream fence ordering") {
     }
   }
 }
+
+TEST_CASE("test fast synch cross device sub-16B slice and multi-hop pipeline") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  auto fast = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
+  auto gs = new_stream(Device::gpu);
+  auto cs = new_stream(Device::cpu);
+
+  // Verify sub-4B, odd-offset sliced bfloat16/uint8 cross-device flushes never
+  // clobber neighboring elements sharing the underlying buffer.
+  for (int len : {1, 2, 3, 7, 15, 16, 17, 31, 33}) {
+    for (int off : {0, 1, 2, 3, 5, 8, 15}) {
+      const int total = off + len + 16;
+      auto base = arange(0, total, uint8, gs);
+      base = add(base, array(static_cast<uint8_t>(1)), gs);
+      auto mid = slice(base, {off}, {off + len}, gs);
+      // Cross GPU -> CPU on the odd-offset slice while reading full base on GPU.
+      auto cpu_sum = sum(astype(mid, int32, cs), cs);
+      auto gpu_base = add(base, array(static_cast<uint8_t>(0)), gs);
+      eval(cpu_sum, gpu_base);
+
+      int32_t expected_mid = 0;
+      for (int i = off; i < off + len; ++i) {
+        expected_mid += ((i + 1) & 0xFF);
+      }
+      CHECK_EQ(cpu_sum.item<int32_t>(), expected_mid);
+      auto host_vec = std::vector<uint8_t>(
+          gpu_base.data<uint8_t>(), gpu_base.data<uint8_t>() + total);
+      for (int i = 0; i < total; ++i) {
+        CHECK_EQ(host_vec[i], static_cast<uint8_t>((i + 1) & 0xFF));
+      }
+    }
+  }
+
+  // Multi-hop GPU -> CPU -> GPU chain inside a single async_eval window (< max_ops_per_buffer).
+  array acc = full({1024}, 1.0f, float32, gs);
+  array one_gpu = full({1024}, 1.0f, float32, gs);
+  array two_cpu = full({1024}, 2.0f, float32, cs);
+  for (int hop = 0; hop < 12; ++hop) {
+    acc = add(acc, one_gpu, gs);
+    acc = add(acc, two_cpu, cs);
+  }
+  acc = sum(acc, gs);
+  async_eval(acc);
+  CHECK_EQ(acc.item<float>(), doctest::Approx(1024.0f * (1.0f + 12.0f * 3.0f)));
+}

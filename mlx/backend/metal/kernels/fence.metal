@@ -11,24 +11,57 @@ constexpr constant metal::thread_scope thread_scope_system =
 }
 
 #include <metal_atomic>
+#include <metal_stdlib>
 
+struct CoherentParams {
+  ulong nbytes;
+  ulong n_vec;
+  uint head;
+  uint pad;
+};
+
+// Byte-exact 128-bit vectorized system-coherence visibility flush:
+// - Partitions [0, nbytes) into disjoint [0, head) + [head, head + 16*n_vec) + [tail_start, nbytes)
+//   so sub-4B tails and odd slice offsets never read or clobber adjacent bytes.
+// - Flushes the 16-byte-aligned interior via uint4 stores and issues the system-scope fence only
+//   on threads that touched memory.
 [[kernel]] void input_coherent(
-    volatile coherent(system) device uint* input [[buffer(0)]],
-    const constant uint& size [[buffer(1)]],
-    uint index [[thread_position_in_grid]]) {
-  if (index < size) {
-    input[index] = input[index];
+    volatile coherent(system) device uchar* raw_in [[buffer(0)]],
+    volatile coherent(system) device uint4* vec_in [[buffer(1)]],
+    const constant CoherentParams& params [[buffer(2)]],
+    uint index [[thread_position_in_grid]],
+    uint grid_stride [[threads_per_grid]]) {
+  bool touched = false;
+  for (ulong idx = ulong(index); idx < params.n_vec; idx += ulong(grid_stride)) {
+    vec_in[idx] = vec_in[idx];
+    touched = true;
   }
+  if (index == 0u) {
+    for (uint i = 0u; i < params.head; ++i) {
+      raw_in[i] = raw_in[i];
+    }
+    const ulong tail_start = ulong(params.head) + (params.n_vec << 4);
+    for (ulong i = tail_start; i < params.nbytes; ++i) {
+      raw_in[i] = raw_in[i];
+    }
+    touched = touched || (params.nbytes > (params.n_vec << 4));
+  }
+  if (touched) {
+    metal::atomic_thread_fence(
+        metal::mem_flags::mem_device,
+        metal::memory_order_seq_cst,
+        metal::thread_scope_system);
+  }
+}
+
+// Single-thread kernel to publish timestamp after prior device writes are visible.
+[[kernel]] void fence_update(
+    volatile coherent(system) device uint* timestamp [[buffer(0)]],
+    constant uint& value [[buffer(1)]]) {
   metal::atomic_thread_fence(
       metal::mem_flags::mem_device,
       metal::memory_order_seq_cst,
       metal::thread_scope_system);
-}
-
-// single thread kernel to update timestamp
-[[kernel]] void fence_update(
-    volatile coherent(system) device uint* timestamp [[buffer(0)]],
-    constant uint& value [[buffer(1)]]) {
   timestamp[0] = value;
   metal::atomic_thread_fence(
       metal::mem_flags::mem_device,
@@ -36,17 +69,25 @@ constexpr constant metal::thread_scope thread_scope_system =
       metal::thread_scope_system);
 }
 
-// single thread kernel to spin wait for timestamp value
+// Single-thread kernel to spin-wait for timestamp value with bounded register backoff so waiting
+// GPU encoders do not saturate the system coherence fabric while CPU/RDMA writes complete.
 [[kernel]] void fence_wait(
     volatile coherent(system) device uint* timestamp [[buffer(0)]],
     constant uint& value [[buffer(1)]]) {
+  uint spin = 0u;
   while (1) {
-    metal::atomic_thread_fence(
-        metal::mem_flags::mem_device,
-        metal::memory_order_seq_cst,
-        metal::thread_scope_system);
     if (timestamp[0] >= value) {
+      metal::atomic_thread_fence(
+          metal::mem_flags::mem_device,
+          metal::memory_order_seq_cst,
+          metal::thread_scope_system);
       break;
     }
+    const uint delay = metal::min(32u, 4u + (spin >> 2));
+    volatile uint pause_acc = 0u;
+    for (uint d = 0u; d < delay; ++d) {
+      pause_acc = pause_acc + 1u;
+    }
+    ++spin;
   }
 }
