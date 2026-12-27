@@ -7,7 +7,7 @@
 #include "jaccl/rdma.h"
 #include "jaccl/threadpool.h"
 
-constexpr int RING_MAX_CONNS = 4;
+constexpr int RING_MAX_CONNS = 16;
 
 namespace jaccl {
 

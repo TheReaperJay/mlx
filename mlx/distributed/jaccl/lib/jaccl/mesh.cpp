@@ -288,32 +288,20 @@ void MeshGroup::barrier() {
   all_sum(&b, &b, sizeof(b), Dtype::UInt8);
 }
 
-namespace {
-
-size_t mesh_multi_wire_min_bytes() {
-  // With the zero-alloc spin-then-park ThreadPool (<0.4 us wake), 4-wire TB5
-  // striping wins down to 16 KiB (4 x 4096B MTU, covering B=1..4 TP=2 all_sum).
-  static const size_t threshold = []() -> size_t {
-    if (const char* env = std::getenv("JACCL_MULTI_WIRE_MIN_BYTES")) {
-      long long val = std::atoll(env);
-      if (val > 0) {
-        return static_cast<size_t>(val);
-      }
-    }
-    return 16 * 1024;
-  }();
-  return threshold;
-}
-
-} // namespace
-
 template <typename Fn>
 void MeshGroup::split_wires(size_t n_bytes, int64_t total, Fn&& fn) {
-  int n_wires = n_bytes >= mesh_multi_wire_min_bytes() ? n_wires_ : 1;
-  int64_t per_wire = (total + n_wires - 1) / n_wires;
+  if (total <= 0) {
+    return;
+  }
+  const int n_wires = select_active_wires(n_bytes, n_wires_, total);
+  const int64_t q = total / n_wires;
+  const int64_t r = total % n_wires;
   dispatch_wires(&pool_, n_wires, [&](int w) {
-    int64_t offset = std::min(total, w * per_wire);
-    fn(w, offset, std::min(per_wire, total - offset));
+    const int64_t w64 = static_cast<int64_t>(w);
+    const int64_t offset =
+        (w64 < r) ? w64 * (q + 1) : r * (q + 1) + (w64 - r) * q;
+    const int64_t len = (w64 < r) ? (q + 1) : q;
+    fn(w, offset, len);
   });
 }
 

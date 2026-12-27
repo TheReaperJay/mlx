@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -73,6 +74,58 @@ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
 } // namespace
 
 namespace jaccl {
+
+inline size_t min_bytes_per_wire() {
+  static const size_t per_wire = []() -> size_t {
+    if (const char* env = std::getenv("JACCL_MIN_BYTES_PER_WIRE")) {
+      long long val = std::atoll(env);
+      if (val > 0) {
+        return static_cast<size_t>(val);
+      }
+    }
+    return static_cast<size_t>(FRAME_SIZE);
+  }();
+  return per_wire;
+}
+
+inline size_t multi_wire_min_total_bytes_override() {
+  static const size_t total_min = []() -> size_t {
+    if (const char* env = std::getenv("JACCL_MULTI_WIRE_MIN_BYTES")) {
+      long long val = std::atoll(env);
+      if (val > 0) {
+        return static_cast<size_t>(val);
+      }
+    }
+    return 0;
+  }();
+  return total_min;
+}
+
+// Dynamically select active wire count in [1, max_wires] so every active wire
+// transfers at least one full RDMA frame (FRAME_SIZE = 4096B by default) and at
+// least one logical unit (`max_units`), scaling continuously across 1..N
+// physical Thunderbolt cables with zero hardcoded 4-wire cliffs.
+inline int select_active_wires(
+    size_t wire_bytes,
+    int max_wires,
+    int64_t max_units) {
+  if (max_wires <= 1 || max_units <= 1) {
+    return 1;
+  }
+  const size_t min_total = multi_wire_min_total_bytes_override();
+  if (min_total > 0 && wire_bytes < min_total) {
+    return 1;
+  }
+  const size_t per_wire = std::max<size_t>(1, min_bytes_per_wire());
+  const size_t by_bytes = std::max<size_t>(1, wire_bytes / per_wire);
+  const int capped_by_units = static_cast<int>(
+      std::min<int64_t>(max_units, static_cast<int64_t>(max_wires)));
+  return std::clamp<int>(
+      static_cast<int>(
+          std::min<size_t>(by_bytes, static_cast<size_t>(max_wires))),
+      1,
+      capped_by_units);
+}
 
 /**
  * Wrapper for the ibverbs API.
