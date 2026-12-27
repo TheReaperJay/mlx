@@ -424,18 +424,37 @@ TEST_CASE("test fast synch cross device sub-16B slice and multi-hop pipeline") {
     }
   }
 
-  // Multi-hop GPU -> CPU -> GPU chain (>64 hops exercises 64-slot done_ring wrap
-  // and >10 active cross-device commits without wait_for_capacity stalls).
-  array acc = full({1024}, 1.0f, float32, gs);
+  // Multi-hop GPU -> CPU -> GPU chains across 1, 2, 17, 92, and 100 hops
+  // (exercises adaptive in-flight < 2 CommandBuffer commit batching, zero-split
+  // intra-encoder Fence::wait barriers, 64-slot done_ring wrap, and both GPU
+  // and CPU terminal outputs under async_eval and synchronous eval).
   array one_gpu = full({1024}, 1.0f, float32, gs);
   array two_cpu = full({1024}, 2.0f, float32, cs);
-  for (int hop = 0; hop < 100; ++hop) {
-    acc = add(acc, one_gpu, gs);
-    acc = add(acc, two_cpu, cs);
+  for (int hops : {1, 2, 17, 92, 100}) {
+    // GPU-terminal chain
+    array acc_gpu = full({1024}, 1.0f, float32, gs);
+    for (int hop = 0; hop < hops; ++hop) {
+      acc_gpu = add(acc_gpu, one_gpu, gs);
+      acc_gpu = add(acc_gpu, two_cpu, cs);
+    }
+    acc_gpu = sum(acc_gpu, gs);
+    async_eval(acc_gpu);
+    CHECK_EQ(
+        acc_gpu.item<float>(),
+        doctest::Approx(1024.0f * (1.0f + static_cast<float>(hops) * 3.0f)));
+
+    // CPU-terminal chain (verifies gpu::finalize commits open multi-hop CB)
+    array acc_cpu = full({1024}, 1.0f, float32, gs);
+    for (int hop = 0; hop < hops; ++hop) {
+      acc_cpu = add(acc_cpu, one_gpu, gs);
+      acc_cpu = add(acc_cpu, two_cpu, cs);
+    }
+    acc_cpu = sum(acc_cpu, cs);
+    eval(acc_cpu);
+    CHECK_EQ(
+        acc_cpu.item<float>(),
+        doctest::Approx(1024.0f * (1.0f + static_cast<float>(hops) * 3.0f)));
   }
-  acc = sum(acc, gs);
-  async_eval(acc);
-  CHECK_EQ(acc.item<float>(), doctest::Approx(1024.0f * (1.0f + 100.0f * 3.0f)));
 }
 
 TEST_CASE("test stream thread spin then park and 200 active tasks capacity") {
