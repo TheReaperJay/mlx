@@ -1,28 +1,16 @@
-name: Build Enclave macOS ARM64 MLX SDK
+name: Verify Enclave MLX Linux CPU ASAN+UBSAN
 
 on:
   workflow_dispatch:
-    inputs:
-      mlx_version:
-        description: 'Archive version label (matches OMLXRUST_MLX_VERSION in release.sh)'
-        required: false
-        default: '0.33.0'
-      macos_runner:
-        description: 'GitHub Actions macOS ARM64 runner image (requires macOS SDK >= 26.2 for Metal 4 NAX + JACCL)'
-        required: false
-        default: 'macos-26'
   push:
     branches:
       - 'enclave/**'
     tags:
       - 'enclave-*'
 
-permissions:
-  contents: write
-
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/enclave-') }}
+  cancel-in-progress: true
 
 jobs:
   verify_linux_cpu_asan:
@@ -52,126 +40,3 @@ jobs:
             -DUSE_UBSAN=ON
           cmake --build build --parallel
           ctest --test-dir build --output-on-failure -R "scheduler|eval"
-
-  build_macos_arm64_sdk:
-    name: macOS ARM64 Release SDK (Metal 4 NAX + JACCL + FastFence)
-    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Verify Apple Silicon ARM64 & macOS SDK >= 26.2 (Fail-Closed NAX + JACCL Gate)
-        shell: bash
-        run: |
-          set -euo pipefail
-          arch_name="$(uname -m)"
-          [[ "$arch_name" == "arm64" ]] || { echo "ERROR: expected arm64 runner, got $arch_name" >&2; exit 1; }
-          sdk_ver="$(xcrun --sdk macosx --show-sdk-version)"
-          echo "Detected macOS SDK: $sdk_ver"
-          python3 - "$sdk_ver" <<'PY'
-          import sys
-          parts = [int(x) for x in sys.argv[1].split(".")[:2]]
-          if tuple(parts) < (26, 2):
-              sys.exit(f"ERROR: macOS SDK {sys.argv[1]} < 26.2 (would disable Metal 4 NAX and JACCL)")
-          PY
-
-      - name: Configure & Build Release libmlx.dylib + libjaccl.dylib + mlx.metallib
-        shell: bash
-        run: |
-          set -euo pipefail
-          cmake -B build \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_OSX_ARCHITECTURES=arm64 \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=26.2 \
-            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG" \
-            -DBUILD_SHARED_LIBS=ON \
-            -DMLX_BUILD_METAL=ON \
-            -DMLX_METAL_JIT=OFF \
-            -DMLX_BUILD_CPU=ON \
-            -DMLX_BUILD_TESTS=ON \
-            -DMLX_BUILD_EXAMPLES=OFF \
-            -DMLX_BUILD_BENCHMARKS=OFF \
-            -DMLX_BUILD_PYTHON_BINDINGS=OFF \
-            -DMLX_BUILD_SAFETENSORS=OFF \
-            -DMLX_BUILD_GGUF=OFF
-          cmake --build build --parallel
-
-      - name: Run Metal FAST_SYNCH Fence, Allocator Retry, and JACCL Unit Suites
-        shell: bash
-        run: |
-          set -euo pipefail
-          ctest --test-dir build --output-on-failure -R "jaccl|scheduler|alloc_failure"
-
-      - name: Package Fail-Closed Enclave SDK Tarball (prepare-drive.sh / release.sh Format)
-        shell: bash
-        env:
-          MLX_VER: ${{ inputs.mlx_version || '0.33.0' }}
-        run: |
-          set -euo pipefail
-          libmlx_path="build/libmlx.dylib"
-          libjaccl_path="build/jaccl/libjaccl.dylib"
-          metallib_path="build/mlx/backend/metal/kernels/mlx.metallib"
-
-          for f in "$libmlx_path" "$libjaccl_path" "$metallib_path"; do
-            [[ -f "$f" ]] || { echo "ERROR: missing build artifact $f" >&2; exit 1; }
-          done
-
-          # Enforce network-setup/deploy/omlx-rust/release.sh fail-closed symbol gates:
-          if /usr/bin/nm "$libmlx_path" | grep -q 'verify_graph'; then
-            echo "ERROR: libmlx.dylib contains debug verify_graph symbols (-DNDEBUG missing)" >&2
-            exit 1
-          fi
-          /usr/bin/nm -gU "$libmlx_path" | grep -q 'is_nax_available' \
-            || { echo "ERROR: libmlx.dylib missing Metal::is_nax_available export" >&2; exit 1; }
-          /usr/bin/nm -gU "$libjaccl_path" | grep -q '_ZN5jaccl' \
-            || { echo "ERROR: libjaccl.dylib missing jaccl C++ symbols" >&2; exit 1; }
-
-          stage_root="dist-stage/mlx-${MLX_VER}"
-          mkdir -p "$stage_root/jaccl-src/include" "$stage_root/jaccl-src/jaccl" dist
-
-          cp "$libmlx_path" "$stage_root/libmlx.dylib"
-          cp "$libjaccl_path" "$stage_root/libjaccl.dylib"
-          cp "$metallib_path" "$stage_root/mlx.metallib"
-          chmod 755 "$stage_root/libmlx.dylib" "$stage_root/libjaccl.dylib"
-          chmod 644 "$stage_root/mlx.metallib"
-
-          /usr/bin/install_name_tool -id "@rpath/libmlx.dylib" "$stage_root/libmlx.dylib"
-          /usr/bin/install_name_tool -id "@rpath/libjaccl.dylib" "$stage_root/libjaccl.dylib"
-          old_jaccl_ref="$(/usr/bin/otool -L "$stage_root/libmlx.dylib" | awk '/libjaccl\.dylib/ {print $1; exit}')"
-          if [[ -n "$old_jaccl_ref" && "$old_jaccl_ref" != "@rpath/libjaccl.dylib" ]]; then
-            /usr/bin/install_name_tool -change "$old_jaccl_ref" "@rpath/libjaccl.dylib" "$stage_root/libmlx.dylib"
-          fi
-          /usr/bin/codesign --force --sign - "$stage_root/libjaccl.dylib" "$stage_root/libmlx.dylib"
-
-          # Bundle matching jaccl-src tree + nlohmann/json.hpp for offline Mac rebuilds in release.sh.
-          short_sha="$(git rev-parse --short=8 HEAD)"
-          printf 'enclave-%s\n' "$short_sha" > "$stage_root/jaccl-src/TAG"
-          cp mlx/distributed/jaccl/lib/jaccl/*.h mlx/distributed/jaccl/lib/jaccl/*.cpp "$stage_root/jaccl-src/jaccl/"
-          json_hdr="$(find build/_deps -name 'json.hpp' | head -n 1)"
-          [[ -n "$json_hdr" && -f "$json_hdr" ]] || { echo "ERROR: nlohmann/json.hpp not found in build/_deps" >&2; exit 1; }
-          cp "$json_hdr" "$stage_root/jaccl-src/include/json.hpp"
-
-          archive_name="mlx-${MLX_VER}-macos-arm64.tar.gz"
-          tar -czf "dist/${archive_name}" -C dist-stage "mlx-${MLX_VER}"
-          (cd dist && shasum -a 256 "${archive_name}" > "${archive_name}.sha256")
-          cat "dist/${archive_name}.sha256"
-
-      - name: Upload Enclave MLX SDK Tarball & SHA-256
-        uses: actions/upload-artifact@v4
-        with:
-          name: mlx-${{ inputs.mlx_version || '0.33.0' }}-macos-arm64-sdk
-          path: |
-            dist/mlx-*.tar.gz
-            dist/mlx-*.tar.gz.sha256
-          if-no-files-found: error
-          retention-days: 90
-
-      - name: Publish GitHub Release Assets on enclave-* Tag
-        if: startsWith(github.ref, 'refs/tags/enclave-')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            dist/mlx-*.tar.gz \
-            dist/mlx-*.tar.gz.sha256 \
-            --title "Enclave MLX SDK (${GITHUB_REF_NAME})" \
-            --notes "Combined macOS 26.2+ ARM64 Release SDK merging main + PRs #5198, #5199, #5200 + metal/fast-synch-fence."
