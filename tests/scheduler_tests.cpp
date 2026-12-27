@@ -424,15 +424,60 @@ TEST_CASE("test fast synch cross device sub-16B slice and multi-hop pipeline") {
     }
   }
 
-  // Multi-hop GPU -> CPU -> GPU chain inside a single async_eval window (< max_ops_per_buffer).
+  // Multi-hop GPU -> CPU -> GPU chain (>64 hops exercises 64-slot done_ring wrap
+  // and >10 active cross-device commits without wait_for_capacity stalls).
   array acc = full({1024}, 1.0f, float32, gs);
   array one_gpu = full({1024}, 1.0f, float32, gs);
   array two_cpu = full({1024}, 2.0f, float32, cs);
-  for (int hop = 0; hop < 12; ++hop) {
+  for (int hop = 0; hop < 100; ++hop) {
     acc = add(acc, one_gpu, gs);
     acc = add(acc, two_cpu, cs);
   }
   acc = sum(acc, gs);
   async_eval(acc);
-  CHECK_EQ(acc.item<float>(), doctest::Approx(1024.0f * (1.0f + 12.0f * 3.0f)));
+  CHECK_EQ(acc.item<float>(), doctest::Approx(1024.0f * (1.0f + 100.0f * 3.0f)));
+}
+
+TEST_CASE("test stream thread spin then park and 200 active tasks capacity") {
+  auto cs = new_stream(Device::cpu);
+
+  // 1. Rapid back-to-back tasks (exercises user-space spin wakeup) + delayed
+  //    tasks after park (exercises clean cond.wait sleep & wakeup) in strict FIFO order.
+  std::atomic<int> seq{0};
+  bool order_ok = true;
+  for (int i = 0; i < 128; ++i) {
+    scheduler::enqueue(cs, [&seq, &order_ok, i]() {
+      int prev = seq.fetch_add(1, std::memory_order_acq_rel);
+      if (prev != i) {
+        order_ok = false;
+      }
+    });
+  }
+  synchronize(cs);
+  CHECK_EQ(seq.load(), 128);
+  CHECK(order_ok);
+
+  // Let the worker park past the 2048-iteration spin window, then wake cleanly.
+  std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  for (int i = 128; i < 160; ++i) {
+    scheduler::enqueue(cs, [&seq, &order_ok, i]() {
+      int prev = seq.fetch_add(1, std::memory_order_acq_rel);
+      if (prev != i) {
+        order_ok = false;
+      }
+    });
+  }
+  synchronize(cs);
+  CHECK_EQ(seq.load(), 160);
+  CHECK(order_ok);
+
+  // 2. Verify 200 in-flight ActiveTasks (exceeding 92-hop TP=2 + async_eval window)
+  //    never block wait_for_capacity under default MLX_MAX_ACTIVE_TASKS=256.
+  std::vector<std::unique_ptr<scheduler::ActiveTask>> tasks;
+  tasks.reserve(200);
+  for (int i = 0; i < 200; ++i) {
+    tasks.push_back(std::make_unique<scheduler::ActiveTask>(cs));
+  }
+  scheduler::wait_for_capacity({cs});
+  tasks.clear();
 }
