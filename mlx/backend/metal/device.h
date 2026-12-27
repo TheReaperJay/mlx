@@ -102,6 +102,11 @@ class MLX_API CommandEncoder {
   void wait_event(Event event, uint64_t value);
   void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
+  int num_ops() const {
+    return buffer_ops_;
+  }
+  int in_flight_command_buffers() const;
+  uint64_t command_buffer_generation() const;
   bool has_encoded_ops() const {
     return (buffer_ops_ > 0) || (encoder_.get() != nullptr);
   }

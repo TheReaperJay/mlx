@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 
 #include "mlx/backend/metal/device.h"
@@ -29,6 +30,18 @@ struct FusedCoherentFenceParams {
   uint32_t ring_slot;
 };
 
+// Diagnostic override to force legacy per-hop CommandBuffer commit when
+// MLX_FENCE_ALWAYS_COMMIT=1; default (0) uses adaptive double-buffered commits.
+bool always_commit_cross_device_fence() {
+  static const bool force = []() {
+    if (const char* env = std::getenv("MLX_FENCE_ALWAYS_COMMIT")) {
+      return std::atoi(env) != 0;
+    }
+    return false;
+  }();
+  return force;
+}
+
 } // namespace
 
 struct FenceImpl {
@@ -52,6 +65,8 @@ struct FenceImpl {
 
   bool use_fast{false};
   uint32_t count{0};
+  int last_retained_stream{-1};
+  uint64_t last_retained_gen{0};
   std::optional<allocator::Data> fence;
   std::unique_ptr<Event> event;
 
@@ -61,6 +76,20 @@ struct FenceImpl {
 
   std::atomic_uint* cpu_value() {
     return static_cast<std::atomic_uint*>(buffer()->contents());
+  }
+
+  void retain_on_command_buffer(
+      Stream stream,
+      metal::CommandEncoder& enc,
+      const std::shared_ptr<void>& fence_ref) {
+    const uint64_t gen = enc.command_buffer_generation();
+    if (gen == 0 || last_retained_stream != stream.index ||
+        last_retained_gen != gen) {
+      last_retained_stream = stream.index;
+      last_retained_gen = gen;
+      enc.get_command_buffer()->addCompletedHandler(
+          [fence_ = fence_ref](MTL::CommandBuffer*) {});
+    }
   }
 };
 
@@ -95,14 +124,16 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   auto& compute_encoder = metal::get_command_encoder(stream);
   auto kernel = d.get_kernel("fence_wait");
 
-  // When this CommandBuffer already contains earlier dispatches, isolate the
-  // spin-wait in its own encoder with wait_in_flight=true (PR #4689). When the
-  // CommandBuffer is fresh (immediately after a cross-device Fence::update
-  // commit), keep the single ComputeCommandEncoder open across fence_wait +
-  // barrier() so the consumer layer pays zero encoder-split / MTL::Fence tax.
-  const bool had_prior_ops = compute_encoder.has_encoded_ops();
-  if (had_prior_ops) {
-    compute_encoder.end_encoding();
+  // Keep the active concurrent ComputeCommandEncoder open across multi-hop
+  // CommandBuffers instead of splitting into 2 ComputeCommandEncoders + 2
+  // MTL::Fences per hop. When earlier dispatches (e.g. a prior hop's
+  // input_coherent_fence_update) are already encoded in this encoder, a buffer
+  // memoryBarrier forces them to retire and publish coherent(system) writes
+  // before fence_wait starts spinning; mark_wait_in_flight() orders this
+  // encoder after any previously closed encoders (PR #4689), and the trailing
+  // barrier blocks all consumer dispatches until fence_wait observes the fence.
+  if (compute_encoder.has_encoded_ops()) {
+    compute_encoder.barrier();
   }
 
   compute_encoder.register_output_array(x);
@@ -113,15 +144,10 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   compute_encoder.set_bytes(value, 1);
   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
 
-  if (had_prior_ops) {
-    compute_encoder.end_encoding(true);
-  } else {
-    compute_encoder.mark_wait_in_flight();
-    compute_encoder.barrier();
-  }
+  compute_encoder.mark_wait_in_flight();
+  compute_encoder.barrier();
 
-  compute_encoder.get_command_buffer()->addCompletedHandler(
-      [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
+  f.retain_on_command_buffer(stream, compute_encoder, fence_);
 }
 
 uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
@@ -197,13 +223,22 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
     compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
   }
 
-  compute_encoder.get_command_buffer()->addCompletedHandler(
-      [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
+  f.retain_on_command_buffer(stream, compute_encoder, fence_);
 
   if (cross_device) {
-    compute_encoder.end_encoding();
-    auto active = std::make_shared<scheduler::ActiveTask>(stream);
-    compute_encoder.commit([active]() { active->done(); });
+    // Prime GPU + CPU RDMA overlap immediately while fewer than 2
+    // CommandBuffers are in flight on this stream's MTLCommandQueue, then keep
+    // encoding subsequent RDMA hops into the open CommandBuffer until
+    // needs_commit() (max_ops_per_buffer / max_mb_per_buffer) or
+    // gpu::finalize() commits the tail.
+    const bool pipeline_under_primed =
+        compute_encoder.in_flight_command_buffers() < 2;
+    if (always_commit_cross_device_fence() || pipeline_under_primed ||
+        compute_encoder.needs_commit()) {
+      compute_encoder.end_encoding();
+      auto active = std::make_shared<scheduler::ActiveTask>(stream);
+      compute_encoder.commit([active]() { active->done(); });
+    }
   }
   return f.count;
 }
