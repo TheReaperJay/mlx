@@ -26,6 +26,20 @@ EventImpl::~EventImpl() {
 }
 
 void EventImpl::wait(uint64_t value) {
+  if (mtl_event_->signaledValue() >= value) {
+    return;
+  }
+  // Poll the user-space shared-memory signaledValue page briefly before
+  // entering IOKit / GCD MTLSharedEventListener kernel notification sleep.
+  static constexpr int kUserSpinIters = 4096;
+  for (int spin = 0; spin < kUserSpinIters; ++spin) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    asm volatile("yield" ::: "memory");
+#endif
+    if (mtl_event_->signaledValue() >= value) {
+      return;
+    }
+  }
   mtl_event_->waitUntilSignaledValue(value, -1); // never times out
 }
 

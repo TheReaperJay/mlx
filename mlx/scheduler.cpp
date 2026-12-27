@@ -1,5 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <algorithm>
+#include <atomic>
 #include <future>
 #include <thread>
 
@@ -12,7 +14,15 @@
 
 namespace mlx::core {
 
-static constexpr int MAX_ACTIVE_TASKS = 10;
+namespace {
+
+int max_active_tasks() {
+  static const int limit =
+      std::max(10, config::get("MLX_MAX_ACTIVE_TASKS", 256));
+  return limit;
+}
+
+} // namespace
 
 void synchronize(Stream s) {
   if (s.device == mlx::core::Device::cpu) {
@@ -46,6 +56,8 @@ struct StreamThread {
   std::mutex mtx;
   std::queue<std::function<void()>> q;
   std::condition_variable cond;
+  std::atomic<uint32_t> pending{0};
+  std::atomic<bool> stopping{false};
   bool stop;
   std::thread thread;
   Error error;
@@ -53,6 +65,7 @@ struct StreamThread {
   StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
 
   ~StreamThread() {
+    stopping.store(true, std::memory_order_release);
     {
       std::lock_guard<std::mutex> lk(mtx);
       stop = true;
@@ -62,7 +75,22 @@ struct StreamThread {
   }
 
   void thread_fn() {
+    static constexpr int kSpinIters = 2048;
     while (true) {
+      if (pending.load(std::memory_order_acquire) == 0 &&
+          !stopping.load(std::memory_order_acquire)) {
+        for (int spin = 0; spin < kSpinIters; ++spin) {
+          if (pending.load(std::memory_order_acquire) != 0 ||
+              stopping.load(std::memory_order_acquire)) {
+            break;
+          }
+#if defined(__aarch64__) || defined(_M_ARM64)
+          asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+          __builtin_ia32_pause();
+#endif
+        }
+      }
       std::function<void()> task;
       {
         std::unique_lock<std::mutex> lk(mtx);
@@ -72,6 +100,7 @@ struct StreamThread {
         }
         task = std::move(q.front());
         q.pop();
+        pending.fetch_sub(1, std::memory_order_release);
       }
 
       task();
@@ -89,14 +118,16 @@ struct StreamThread {
             "Cannot enqueue work after stream is stopped.");
       }
       q.emplace(std::move(f));
+      pending.fetch_add(1, std::memory_order_release);
     }
     cond.notify_one();
   }
 };
 
 void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
+  const int limit = max_active_tasks();
   int n = n_active_tasks_.load();
-  if (n <= MAX_ACTIVE_TASKS && !(n > 0 && allocator::over_memory_limit())) {
+  if (n <= limit && !(n > 0 && allocator::over_memory_limit())) {
     return;
   }
   // Commit any open streams

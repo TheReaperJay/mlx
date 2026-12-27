@@ -14,11 +14,19 @@ namespace mlx::core {
 
 namespace {
 
-struct CoherentParams {
+constexpr uint32_t kDoneRingSlots = 64u;
+constexpr int64_t kDoneRingByteOffset = 16; // 16-byte aligned Metal buffer offset
+constexpr size_t kFenceAllocBytes =
+    static_cast<size_t>(kDoneRingByteOffset) +
+    static_cast<size_t>(kDoneRingSlots) * sizeof(uint32_t);
+
+struct FusedCoherentFenceParams {
   uint64_t nbytes;
   uint64_t n_vec;
   uint32_t head;
-  uint32_t pad;
+  uint32_t value;
+  uint32_t num_groups;
+  uint32_t ring_slot;
 };
 
 } // namespace
@@ -35,7 +43,9 @@ struct FenceImpl {
     if (!use_fast) {
       event = std::make_unique<Event>(stream);
     } else {
-      fence.emplace(allocator::malloc(sizeof(uint32_t)));
+      fence.emplace(allocator::malloc(kFenceAllocBytes));
+      auto* words = static_cast<uint32_t*>(buffer()->contents());
+      std::fill_n(words, kFenceAllocBytes / sizeof(uint32_t), 0u);
       cpu_value()->store(0u, std::memory_order_relaxed);
     }
   }
@@ -85,19 +95,30 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   auto& compute_encoder = metal::get_command_encoder(stream);
   auto kernel = d.get_kernel("fence_wait");
 
-  compute_encoder.end_encoding();
+  // When this CommandBuffer already contains earlier dispatches, isolate the
+  // spin-wait in its own encoder with wait_in_flight=true (PR #4689). When the
+  // CommandBuffer is fresh (immediately after a cross-device Fence::update
+  // commit), keep the single ComputeCommandEncoder open across fence_wait +
+  // barrier() so the consumer layer pays zero encoder-split / MTL::Fence tax.
+  const bool had_prior_ops = compute_encoder.has_encoded_ops();
+  if (had_prior_ops) {
+    compute_encoder.end_encoding();
+  }
 
-  // Register outputs to ensure that no kernels which depends on the
-  // output starts before this one is done
   compute_encoder.register_output_array(x);
 
   MTL::Size kernel_dims = MTL::Size(1, 1, 1);
   compute_encoder.set_compute_pipeline_state(kernel);
-
   compute_encoder.set_buffer(f.buffer(), 0);
   compute_encoder.set_bytes(value, 1);
   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
-  compute_encoder.end_encoding(true);
+
+  if (had_prior_ops) {
+    compute_encoder.end_encoding(true);
+  } else {
+    compute_encoder.mark_wait_in_flight();
+    compute_encoder.barrier();
+  }
 
   compute_encoder.get_command_buffer()->addCompletedHandler(
       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
@@ -124,55 +145,61 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& d = metal::device(stream.device);
   auto& compute_encoder = metal::get_command_encoder(stream);
 
-  // Launch vectorized 128-bit input visibility flush before cross-device handoff.
   const uint64_t nbytes =
       static_cast<uint64_t>(x.data_size()) * static_cast<uint64_t>(x.itemsize());
   if (cross_device && nbytes > 0) {
-    auto kernel = d.get_kernel("input_coherent");
+    // Single-launch fused 128-bit input coherence flush + atomic last-TG
+    // timestamp publish (eliminates separate MTL::BarrierScopeBuffers +
+    // 1x1x1 fence_update launch while spreading 256-thread TGs across cores).
+    auto kernel = d.get_kernel("input_coherent_fence_update");
     const uint64_t byte_off = static_cast<uint64_t>(x.offset());
     const uint32_t align_pad =
         static_cast<uint32_t>((16ull - (byte_off & 15ull)) & 15ull);
     const uint32_t head =
         static_cast<uint32_t>(std::min<uint64_t>(nbytes, align_pad));
     const uint64_t n_vec = (nbytes - head) >> 4;
-    // Keep buffer(1) strictly 16-byte aligned even when n_vec == 0 (never dereferenced).
     const int64_t vec_offset = (n_vec > 0)
         ? static_cast<int64_t>(head)
         : -static_cast<int64_t>(byte_off & 15ull);
-    const CoherentParams params{nbytes, n_vec, head, 0u};
 
-    constexpr uint64_t kGroupSize = 1024ull;
+    constexpr uint64_t kGroupSize = 256ull;
+    constexpr uint64_t kVecsPerThreadTarget = 4ull;
+    constexpr uint64_t kVecsPerGroup = kGroupSize * kVecsPerThreadTarget;
     constexpr uint64_t kMaxGroups = 65535ull;
-    const uint64_t active_threads = std::max<uint64_t>(1ull, n_vec);
     const uint64_t groups = std::min<uint64_t>(
-        kMaxGroups, (active_threads + kGroupSize - 1ull) / kGroupSize);
+        kMaxGroups,
+        std::max<uint64_t>(1ull, (n_vec + kVecsPerGroup - 1ull) / kVecsPerGroup));
+    const uint32_t ring_slot = f.count & (kDoneRingSlots - 1u);
+    const FusedCoherentFenceParams params{
+        nbytes,
+        n_vec,
+        head,
+        f.count,
+        static_cast<uint32_t>(groups),
+        ring_slot};
+
     MTL::Size group_dims = MTL::Size(kGroupSize, 1, 1);
     MTL::Size grid_dims = MTL::Size(groups, 1, 1);
     compute_encoder.set_compute_pipeline_state(kernel);
     compute_encoder.set_input_array(x, 0);
     compute_encoder.set_input_array(x, 1, vec_offset);
-    compute_encoder.set_bytes(params, 2);
+    compute_encoder.set_buffer(f.buffer(), 2, 0);
+    compute_encoder.set_buffer(f.buffer(), 3, kDoneRingByteOffset);
+    compute_encoder.set_bytes(params, 4);
     compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  } else {
+    compute_encoder.barrier();
+    auto kernel = d.get_kernel("fence_update");
+    MTL::Size kernel_dims = MTL::Size(1, 1, 1);
+    compute_encoder.set_compute_pipeline_state(kernel);
+    compute_encoder.set_buffer(f.buffer(), 0);
+    compute_encoder.set_bytes(f.count, 1);
+    compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
   }
-
-  // Barrier on previous kernels
-  compute_encoder.barrier();
-
-  // Launch value update kernel
-  auto kernel = d.get_kernel("fence_update");
-  MTL::Size kernel_dims = MTL::Size(1, 1, 1);
-  compute_encoder.set_compute_pipeline_state(kernel);
-
-  compute_encoder.set_buffer(f.buffer(), 0);
-  compute_encoder.set_bytes(f.count, 1);
-  compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
 
   compute_encoder.get_command_buffer()->addCompletedHandler(
       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
 
-  // Flush cross-device producer work to the GPU immediately so a waiting CPU /
-  // RDMA communication stream overlaps subsequent host graph encoding instead
-  // of spinning on an uncommitted MTL::CommandBuffer until finalize().
   if (cross_device) {
     compute_encoder.end_encoding();
     auto active = std::make_shared<scheduler::ActiveTask>(stream);
