@@ -22,6 +22,12 @@ RingGroup::RingGroup(
       left_(create_connections(left_devices)),
       right_(create_connections(right_devices)),
       pool_(n_conns_ > 0 ? n_conns_ - 1 : 0) {
+  if (left_.size() != right_.size()) {
+    std::ostringstream msg;
+    msg << "[jaccl] Ring mode requires equal left/right connection counts but got "
+        << left_.size() << " left and " << right_.size() << " right.";
+    throw std::runtime_error(msg.str());
+  }
   if (left_.size() > RING_MAX_CONNS || right_.size() > RING_MAX_CONNS) {
     std::ostringstream msg;
     msg << "[jaccl] Up to " << RING_MAX_CONNS << " per direction supported but "
@@ -220,11 +226,13 @@ void RingGroup::all_min(
 }
 
 void RingGroup::all_gather(const void* input, void* output, size_t n_bytes) {
+  const int active_wires = select_active_wires(
+      n_bytes / 2, n_conns_, static_cast<int64_t>(n_bytes) / 2);
   ring_.all_gather(
       static_cast<const char*>(input),
       static_cast<char*>(output),
       n_bytes,
-      n_conns_);
+      active_wires);
 }
 
 void RingGroup::sum_scatter(
@@ -247,7 +255,9 @@ void RingGroup::send(const void* input, size_t n_bytes, int dst) {
         << "but tried to send to " << dst << " from " << rank_ << std::endl;
     throw std::runtime_error(msg.str());
   }
-  ring_.send(static_cast<const char*>(input), n_bytes, dst, n_conns_);
+  const int active_wires =
+      select_active_wires(n_bytes, n_conns_, static_cast<int64_t>(n_bytes));
+  ring_.send(static_cast<const char*>(input), n_bytes, dst, active_wires);
 }
 
 void RingGroup::recv(void* output, size_t n_bytes, int src) {
@@ -259,7 +269,9 @@ void RingGroup::recv(void* output, size_t n_bytes, int src) {
         << "but tried to recv from " << src << " to " << rank_ << std::endl;
     throw std::runtime_error(msg.str());
   }
-  ring_.recv(static_cast<char*>(output), n_bytes, src, n_conns_);
+  const int active_wires =
+      select_active_wires(n_bytes, n_conns_, static_cast<int64_t>(n_bytes));
+  ring_.recv(static_cast<char*>(output), n_bytes, src, active_wires);
 }
 
 void RingGroup::barrier() {
@@ -276,13 +288,22 @@ void RingGroup::all_reduce(
   auto in_ptr = static_cast<const T*>(input);
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
+  const size_t per_wire = std::max<size_t>(1, min_bytes_per_wire());
+  const size_t min_total = multi_wire_min_total_bytes_override();
+  const size_t chunk_bytes = n_bytes / std::max<size_t>(1, static_cast<size_t>(size_));
 
-  if (n_bytes < 16384 || count < size_ * 2 * n_conns_) {
+  if ((min_total > 0 && n_bytes < min_total) || chunk_bytes < 2 * per_wire ||
+      count < static_cast<int64_t>(size_) * 2) {
     ring_.all_reduce<1, T, ReduceOp>(in_ptr, out_ptr, count, 1, reduce_op);
     return;
   }
 
-  ring_.all_reduce<2, T, ReduceOp>(in_ptr, out_ptr, count, n_conns_, reduce_op);
+  const int active_wires = select_active_wires(
+      chunk_bytes / 2,
+      n_conns_,
+      count / (static_cast<int64_t>(size_) * 2));
+  ring_.all_reduce<2, T, ReduceOp>(
+      in_ptr, out_ptr, count, active_wires, reduce_op);
 }
 
 template <typename T, typename ReduceOp>
@@ -302,16 +323,13 @@ void RingGroup::reduce_scatter(
   }
 
   int64_t total = static_cast<int64_t>(size_) * count;
-
-  // Mirror the all_reduce heuristics: use a single wire for small messages and
-  // scale up to n_conns_ wires for large ones where bandwidth dominates.
-  if (total < size_ * 2 * n_conns_ || n_bytes < 16384) {
-    ring_.reduce_scatter<T, ReduceOp>(in_ptr, out_ptr, total, 1, reduce_op);
-    return;
-  }
+  const size_t min_total = multi_wire_min_total_bytes_override();
+  const int active_wires = (min_total > 0 && n_bytes < min_total)
+      ? 1
+      : select_active_wires(n_bytes / 2, n_conns_, count / 2);
 
   ring_.reduce_scatter<T, ReduceOp>(
-      in_ptr, out_ptr, total, n_conns_, reduce_op);
+      in_ptr, out_ptr, total, active_wires, reduce_op);
 }
 
 } // namespace jaccl

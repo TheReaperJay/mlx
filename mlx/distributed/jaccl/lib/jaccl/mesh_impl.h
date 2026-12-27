@@ -11,7 +11,6 @@
 constexpr int MESH_MAX_PEERS = 8;
 constexpr int MESH_PIPELINE = 2;
 constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
-constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 64 * 1024;
 
 namespace jaccl {
 
