@@ -1,12 +1,8 @@
 // Copyright © 2023-2024 Apple Inc.
 
-#include <atomic>
 #include <cstdlib>
 #include <functional>
-#include <memory>
-#include <shared_mutex>
 #include <sstream>
-#include <unordered_map>
 
 #include <fmt/format.h>
 
@@ -349,74 +345,6 @@ MTL::Library* load_library(
   throw std::runtime_error(msg.str());
 }
 
-struct EncoderFlightState {
-  std::atomic<int> in_flight{0};
-  std::atomic<uint64_t> generation{1};
-};
-
-std::shared_mutex& flight_registry_mutex() {
-  static auto* mtx = new std::shared_mutex();
-  return *mtx;
-}
-
-std::unordered_map<
-    const CommandEncoder*,
-    std::shared_ptr<EncoderFlightState>>&
-flight_registry() {
-  static auto* map = new std::unordered_map<
-      const CommandEncoder*,
-      std::shared_ptr<EncoderFlightState>>();
-  return *map;
-}
-
-thread_local const CommandEncoder* tls_cached_encoder = nullptr;
-thread_local EncoderFlightState* tls_cached_flight = nullptr;
-
-std::shared_ptr<EncoderFlightState> register_flight_state(
-    const CommandEncoder* enc) {
-  auto state = std::make_shared<EncoderFlightState>();
-  {
-    std::unique_lock lk(flight_registry_mutex());
-    flight_registry()[enc] = state;
-  }
-  tls_cached_encoder = enc;
-  tls_cached_flight = state.get();
-  return state;
-}
-
-void unregister_flight_state(const CommandEncoder* enc) {
-  if (tls_cached_encoder == enc) {
-    tls_cached_encoder = nullptr;
-    tls_cached_flight = nullptr;
-  }
-  std::unique_lock lk(flight_registry_mutex());
-  flight_registry().erase(enc);
-}
-
-std::shared_ptr<EncoderFlightState> find_flight_state_shared(
-    const CommandEncoder* enc) {
-  std::shared_lock lk(flight_registry_mutex());
-  auto& reg = flight_registry();
-  if (auto it = reg.find(enc); it != reg.end()) {
-    return it->second;
-  }
-  return nullptr;
-}
-
-EncoderFlightState* find_flight_state_fast(const CommandEncoder* enc) {
-  if (tls_cached_encoder == enc && tls_cached_flight != nullptr) {
-    return tls_cached_flight;
-  }
-  std::shared_lock lk(flight_registry_mutex());
-  auto& reg = flight_registry();
-  if (auto it = reg.find(enc); it != reg.end()) {
-    tls_cached_encoder = enc;
-    tls_cached_flight = it->second.get();
-    return tls_cached_flight;
-  }
-  return nullptr;
-}
-
 } // namespace
 
 CommandEncoder::CommandEncoder(
@@ -424,7 +352,6 @@ CommandEncoder::CommandEncoder(
     int index,
     ResidencySets& residency_sets)
     : device_(d), residency_sets_(residency_sets) {
-  register_flight_state(this);
   auto pool = new_scoped_memory_pool();
   queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
   if (!queue_) {
@@ -455,7 +382,6 @@ CommandEncoder::~CommandEncoder() {
   auto pool = new_scoped_memory_pool();
   buffer_.reset();
   queue_.reset();
-  unregister_flight_state(this);
 }
 
 void CommandEncoder::set_buffer(
@@ -560,7 +486,10 @@ void CommandEncoder::dispatch_threads(
 }
 
 void CommandEncoder::barrier() {
-  get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
+  if (!encoder_) {
+    return;
+  }
+  encoder_->memoryBarrier(MTL::BarrierScopeBuffers);
   needs_barrier_ = false;
   prev_inputs_.clear();
   prev_outputs_.clear();
@@ -679,20 +608,6 @@ bool CommandEncoder::needs_commit() const {
   return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
 }
 
-int CommandEncoder::in_flight_command_buffers() const {
-  if (auto* state = find_flight_state_fast(this)) {
-    return state->in_flight.load(std::memory_order_acquire);
-  }
-  return 0;
-}
-
-uint64_t CommandEncoder::command_buffer_generation() const {
-  if (auto* state = find_flight_state_fast(this)) {
-    return state->generation.load(std::memory_order_relaxed);
-  }
-  return 0;
-}
-
 void CommandEncoder::commit(std::function<void()> completion) {
   // Metal locks a command buffer's residency at commit time, so attach any
   // sets created since the last commit first.
@@ -703,22 +618,17 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
-  auto flight = find_flight_state_shared(this);
   struct Done {
     Error* error;
-    std::shared_ptr<EncoderFlightState> flight;
     std::vector<Event> wait_events;
     std::vector<std::tuple<Event, uint64_t>> signal_events;
     std::function<void()> completion;
   };
   // Allocate before the events move, so a failure keeps them alive. With only
   // done captured, std::function keeps the handler inline.
-  auto done = std::make_shared<Done>(&error_, std::move(flight));
+  auto done = std::make_shared<Done>(&error_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, flight_state, wait_events, signal_events, completion] = *done;
-    if (flight_state) {
-      flight_state->in_flight.fetch_sub(1, std::memory_order_acq_rel);
-    }
+    auto& [error, wait_events, signal_events, completion] = *done;
     auto& error_ = *error;
     if (completion) {
       completion();
@@ -756,10 +666,6 @@ void CommandEncoder::commit(std::function<void()> completion) {
   done->wait_events = std::move(wait_events_);
   done->signal_events = std::move(signal_events_);
   done->completion = std::move(completion);
-  if (done->flight) {
-    done->flight->in_flight.fetch_add(1, std::memory_order_acq_rel);
-    done->flight->generation.fetch_add(1, std::memory_order_relaxed);
-  }
   buffer_->commit();
   buffer_ = std::move(next);
   buffer_ops_ = 0;

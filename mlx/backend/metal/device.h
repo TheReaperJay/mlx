@@ -95,21 +95,10 @@ class MLX_API CommandEncoder {
   }
 
   void barrier();
-  void mark_wait_in_flight() {
-    wait_in_flight_ = true;
-  }
   void end_encoding(bool wait_in_flight = false);
   void wait_event(Event event, uint64_t value);
   void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
-  int num_ops() const {
-    return buffer_ops_;
-  }
-  int in_flight_command_buffers() const;
-  uint64_t command_buffer_generation() const;
-  bool has_encoded_ops() const {
-    return (buffer_ops_ > 0) || (encoder_.get() != nullptr);
-  }
   void commit(std::function<void()> completion = nullptr);
   void synchronize();
 #ifndef NDEBUG

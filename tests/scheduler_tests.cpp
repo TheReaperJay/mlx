@@ -425,8 +425,8 @@ TEST_CASE("test fast synch cross device sub-16B slice and multi-hop pipeline") {
   }
 
   // Multi-hop GPU -> CPU -> GPU chains across 1, 2, 17, 92, and 100 hops
-  // (exercises adaptive in-flight < 2 CommandBuffer commit batching, zero-split
-  // intra-encoder Fence::wait barriers, 64-slot done_ring wrap, and both GPU
+  // (exercises per-hop cross-device CommandBuffer commits, PR #4689 encoder-
+  // isolated Fence::wait spin-waits, 64-slot done_ring wrap, and both GPU
   // and CPU terminal outputs under async_eval and synchronous eval).
   array one_gpu = full({1024}, 1.0f, float32, gs);
   array two_cpu = full({1024}, 2.0f, float32, cs);
@@ -443,7 +443,7 @@ TEST_CASE("test fast synch cross device sub-16B slice and multi-hop pipeline") {
         acc_gpu.item<float>(),
         doctest::Approx(1024.0f * (1.0f + static_cast<float>(hops) * 3.0f)));
 
-    // CPU-terminal chain (verifies gpu::finalize commits open multi-hop CB)
+    // CPU-terminal chain (verifies per-hop cross-device commit before CPU wait)
     array acc_cpu = full({1024}, 1.0f, float32, gs);
     for (int hop = 0; hop < hops; ++hop) {
       acc_cpu = add(acc_cpu, one_gpu, gs);
