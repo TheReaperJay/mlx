@@ -263,11 +263,18 @@ native_bf16_sum(const void* input, void* output, size_t N) {
   const auto* in = static_cast<const uint16_t*>(input);
   auto* out = static_cast<uint16_t*>(output);
   size_t i = 0;
-  // Load all 32 elements (64B = 1 L1D cache line) before storing so both
-  // disjoint RDMA staging buffers and in == out execute full hardware bfcvtn.
-  for (; i + 32 <= N; i += 32) {
+  // Unroll across a full 128B Apple Silicon L2/SLC cache line (64 BF16 elements)
+  // per iteration so all four 16-element NEON/bfcvtn blocks pipeline back-to-back.
+  for (; i + 64 <= N; i += 64) {
     native_bf16_sum_vec16_step(out + i, in + i, out + i);
     native_bf16_sum_vec16_step(out + i + 16, in + i + 16, out + i + 16);
+    native_bf16_sum_vec16_step(out + i + 32, in + i + 32, out + i + 32);
+    native_bf16_sum_vec16_step(out + i + 48, in + i + 48, out + i + 48);
+  }
+  if (i + 32 <= N) {
+    native_bf16_sum_vec16_step(out + i, in + i, out + i);
+    native_bf16_sum_vec16_step(out + i + 16, in + i + 16, out + i + 16);
+    i += 32;
   }
   if (i + 16 <= N) {
     native_bf16_sum_vec16_step(out + i, in + i, out + i);
@@ -304,9 +311,16 @@ native_bf16_sum(const void* a, const void* b, void* output, size_t N) {
   const auto* __restrict pb = static_cast<const uint16_t*>(b);
   auto* __restrict out = static_cast<uint16_t*>(output);
   size_t i = 0;
-  for (; i + 32 <= N; i += 32) {
+  for (; i + 64 <= N; i += 64) {
     native_bf16_sum_vec16_step(pa + i, pb + i, out + i);
     native_bf16_sum_vec16_step(pa + i + 16, pb + i + 16, out + i + 16);
+    native_bf16_sum_vec16_step(pa + i + 32, pb + i + 32, out + i + 32);
+    native_bf16_sum_vec16_step(pa + i + 48, pb + i + 48, out + i + 48);
+  }
+  if (i + 32 <= N) {
+    native_bf16_sum_vec16_step(pa + i, pb + i, out + i);
+    native_bf16_sum_vec16_step(pa + i + 16, pb + i + 16, out + i + 16);
+    i += 32;
   }
   if (i + 16 <= N) {
     native_bf16_sum_vec16_step(pa + i, pb + i, out + i);

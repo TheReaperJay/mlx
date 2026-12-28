@@ -45,6 +45,8 @@ struct FenceImpl {
   bool use_fast{false};
   uint32_t count{0};
   std::atomic<bool> failed{false};
+  std::atomic<const void*> last_wait_cbuf{nullptr};
+  std::atomic<const void*> last_update_cbuf{nullptr};
   std::optional<allocator::Data> fence;
   std::unique_ptr<Event> event;
 
@@ -105,15 +107,21 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
   compute_encoder.end_encoding(true);
 
-  compute_encoder.get_command_buffer()->addCompletedHandler(
-      [fence_ = fence_](MTL::CommandBuffer* cbuf) {
-        if (cbuf && cbuf->status() == MTL::CommandBufferStatusError) {
-          auto& f = *static_cast<FenceImpl*>(fence_.get());
-          f.failed.store(true, std::memory_order_release);
-          f.cpu_value()->store(
-              std::numeric_limits<uint32_t>::max(), std::memory_order_release);
-        }
-      });
+  auto* wait_cbuf = compute_encoder.get_command_buffer();
+  if (f.last_wait_cbuf.exchange(wait_cbuf, std::memory_order_acq_rel) !=
+      wait_cbuf) {
+    wait_cbuf->addCompletedHandler([fence_ = fence_](MTL::CommandBuffer* cbuf) {
+      auto& f = *static_cast<FenceImpl*>(fence_.get());
+      const void* expected = cbuf;
+      f.last_wait_cbuf.compare_exchange_strong(
+          expected, nullptr, std::memory_order_acq_rel);
+      if (cbuf && cbuf->status() == MTL::CommandBufferStatusError) {
+        f.failed.store(true, std::memory_order_release);
+        f.cpu_value()->store(
+            std::numeric_limits<uint32_t>::max(), std::memory_order_release);
+      }
+    });
+  }
 }
 
 uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
@@ -181,19 +189,28 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   compute_encoder.set_bytes(f.count, 1);
   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
 
-  compute_encoder.get_command_buffer()->addCompletedHandler(
-      [fence_ = fence_](MTL::CommandBuffer* cbuf) {
-        if (cbuf && cbuf->status() == MTL::CommandBufferStatusError) {
+  auto* update_cbuf = compute_encoder.get_command_buffer();
+  if (f.last_update_cbuf.exchange(update_cbuf, std::memory_order_acq_rel) !=
+      update_cbuf) {
+    update_cbuf->addCompletedHandler(
+        [fence_ = fence_](MTL::CommandBuffer* cbuf) {
           auto& f = *static_cast<FenceImpl*>(fence_.get());
-          f.failed.store(true, std::memory_order_release);
-          f.cpu_value()->store(
-              std::numeric_limits<uint32_t>::max(), std::memory_order_release);
-        }
-      });
+          const void* expected = cbuf;
+          f.last_update_cbuf.compare_exchange_strong(
+              expected, nullptr, std::memory_order_acq_rel);
+          if (cbuf && cbuf->status() == MTL::CommandBufferStatusError) {
+            f.failed.store(true, std::memory_order_release);
+            f.cpu_value()->store(
+                std::numeric_limits<uint32_t>::max(),
+                std::memory_order_release);
+          }
+        });
+  }
 
   // Unconditionally commit cross-device producer work immediately so a waiting
   // CPU / RDMA stream never spins on an uncommitted MTL::CommandBuffer.
   if (cross_device) {
+    f.last_update_cbuf.store(nullptr, std::memory_order_release);
     compute_encoder.end_encoding();
     auto active = std::make_shared<scheduler::ActiveTask>(stream);
     compute_encoder.commit([active]() { active->done(); });

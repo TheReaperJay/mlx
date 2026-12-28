@@ -3,8 +3,10 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <memory>
 #include <span>
+#include <type_traits>
 
 #include "jaccl/rdma.h"
 
@@ -37,7 +39,7 @@ class MeshImpl {
     }
     if (size_ <= 1) {
       if (in != out) {
-        std::copy_n(in, size, out);
+        copy_elements(in, out, size);
       }
       return;
     }
@@ -113,7 +115,7 @@ class MeshImpl {
       if (next_local_chunk < total_chunks) {
         int64_t off = next_local_chunk * N;
         int64_t next_elems = std::min(N, total - off);
-        std::copy(in + off, in + off + next_elems, local_staging(b));
+        copy_elements(in + off, local_staging(b), next_elems);
         recv_end[rank_]++;
       }
     };
@@ -133,14 +135,11 @@ class MeshImpl {
 
       int64_t elems = std::min(N, total - read_offset);
       if (need_staging) {
-        std::copy(
-            in + read_offset, in + read_offset + elems, local_staging(buff));
+        copy_elements(in + read_offset, local_staging(buff), elems);
         recv_end[rank_]++;
       }
-      std::copy(
-          in + read_offset,
-          in + read_offset + elems,
-          send_buffer(sz, buff).begin<T>());
+      copy_elements(
+          in + read_offset, send_buffer(sz, buff).begin<T>(), elems);
       post_send_all(sz, buff);
 
       buff++;
@@ -161,7 +160,7 @@ class MeshImpl {
       // If a receive is completed then advance the pointer of completed
       // receives.
       ibv_wc wc[WC_NUM];
-      int n = poll(connections_, WC_NUM, wc);
+      int n = poll_peers(WC_NUM, wc);
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -173,10 +172,8 @@ class MeshImpl {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
             int64_t elems = std::min(N, total - read_offset);
-            std::copy(
-                in + read_offset,
-                in + read_offset + elems,
-                send_buffer(sz, buff).begin<T>());
+            copy_elements(
+                in + read_offset, send_buffer(sz, buff).begin<T>(), elems);
             post_send_all(sz, buff);
 
             completed_send_count[buff] = 0;
@@ -256,7 +253,7 @@ class MeshImpl {
     // Drain remaining in-flight completions (outstanding sends).
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
-      int n = poll(connections_, WC_NUM, wc);
+      int n = poll_peers(WC_NUM, wc);
       in_flight -= n;
     }
   }
@@ -292,10 +289,10 @@ class MeshImpl {
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
       post_recv_all(sz, buff);
-      std::copy(
+      copy_elements(
           our_data + read_offset,
-          our_data + std::min(read_offset + N, total),
-          send_buffer(sz, buff).begin<char>());
+          send_buffer(sz, buff).begin<char>(),
+          std::min(N, total - read_offset));
       post_send_all(sz, buff);
 
       buff++;
@@ -308,7 +305,7 @@ class MeshImpl {
     // Keep going until we have no longer data in flight.
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
-      int n = poll(connections_, WC_NUM, wc);
+      int n = poll_peers(WC_NUM, wc);
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -320,10 +317,10 @@ class MeshImpl {
         if (work_type == SEND_WR && read_offset < total) {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
-            std::copy(
+            copy_elements(
                 our_data + read_offset,
-                our_data + std::min(read_offset + N, total),
-                send_buffer(sz, buff).begin<char>());
+                send_buffer(sz, buff).begin<char>(),
+                std::min(N, total - read_offset));
             post_send_all(sz, buff);
 
             completed_send_count[buff] = 0;
@@ -334,11 +331,10 @@ class MeshImpl {
 
         // Recv completed. If we have more chunks then post another recv.
         else if (work_type == RECV_WR) {
-          std::copy(
+          copy_elements(
               recv_buffer(sz, buff, rank).begin<char>(),
-              recv_buffer(sz, buff, rank).begin<char>() +
-                  std::min(N, total - write_offset[rank]),
-              data + rank * stride + write_offset[rank]);
+              data + rank * stride + write_offset[rank],
+              std::min(N, total - write_offset[rank]));
           write_offset[rank] += N;
           if (write_offset[rank] + N * (PIPELINE - 1) < total) {
             recv_from(sz, rank, buff);
@@ -380,7 +376,7 @@ class MeshImpl {
 
     // Seed the output with our own chunk (skip when already in place).
     if (our_chunk != out) {
-      std::copy_n(our_chunk, total, out);
+      copy_elements(our_chunk, out, total);
     }
 
     // Counters to maintain the state of transfers
@@ -401,8 +397,8 @@ class MeshImpl {
           continue;
         }
         const T* src = in + static_cast<int64_t>(p) * stride + read_offset;
-        std::copy(
-            src, src + elems, scatter_send_buffer(sz, buff, p).begin<T>());
+        copy_elements(
+            src, scatter_send_buffer(sz, buff, p).begin<T>(), elems);
       }
       scatter_post_send_all(sz, buff);
 
@@ -416,7 +412,7 @@ class MeshImpl {
     // Keep going until we have no longer data in flight.
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
-      int n = poll(connections_, WC_NUM, wc);
+      int n = poll_peers(WC_NUM, wc);
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -436,10 +432,8 @@ class MeshImpl {
               }
               const T* src =
                   in + static_cast<int64_t>(p) * stride + read_offset;
-              std::copy(
-                  src,
-                  src + elems,
-                  scatter_send_buffer(sz, buff, p).begin<T>());
+              copy_elements(
+                  src, scatter_send_buffer(sz, buff, p).begin<T>(), elems);
             }
             scatter_post_send_all(sz, buff);
 
@@ -527,10 +521,10 @@ class MeshImpl {
     // Prefill the pipeline
     int buff = 0;
     while (read_offset < n_bytes && buff < PIPELINE) {
-      std::copy(
+      copy_elements(
           in_ptr + read_offset,
-          in_ptr + std::min(read_offset + N, n_bytes),
-          send_buffer(sz, buff).begin<char>());
+          send_buffer(sz, buff).begin<char>(),
+          std::min(N, n_bytes - read_offset));
       send_to(sz, dst, buff);
 
       buff++;
@@ -549,14 +543,15 @@ class MeshImpl {
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
         int rank = wc[i].wr_id & 0xff;
+        (void)rank;
 
         in_flight--;
 
         if (read_offset < n_bytes) {
-          std::copy(
+          copy_elements(
               in_ptr + read_offset,
-              in_ptr + std::min(read_offset + N, n_bytes),
-              send_buffer(sz, buff).begin<char>());
+              send_buffer(sz, buff).begin<char>(),
+              std::min(N, n_bytes - read_offset));
           send_to(sz, dst, buff);
 
           read_offset += N;
@@ -594,14 +589,14 @@ class MeshImpl {
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
         int rank = wc[i].wr_id & 0xff;
+        (void)rank;
 
         in_flight--;
 
-        std::copy(
+        copy_elements(
             recv_buffer(sz, buff, src).begin<char>(),
-            recv_buffer(sz, buff, src).begin<char>() +
-                std::min(n_bytes - write_offset, static_cast<int64_t>(N)),
-            out_ptr + write_offset);
+            out_ptr + write_offset,
+            std::min(n_bytes - write_offset, static_cast<int64_t>(N)));
         write_offset += N;
 
         if (write_offset + (PIPELINE - 1) * N < n_bytes) {
@@ -614,6 +609,25 @@ class MeshImpl {
   }
 
  private:
+  template <typename T>
+  static void copy_elements(const T* src, T* dst, int64_t count) {
+    if (count <= 0) {
+      return;
+    }
+    if constexpr (std::is_trivially_copyable_v<T>) {
+      std::memcpy(dst, src, static_cast<size_t>(count) * sizeof(T));
+    } else {
+      std::copy_n(src, count, dst);
+    }
+  }
+
+  int poll_peers(int num_completions, ibv_wc* work_completions) {
+    if (size_ == 2) [[likely]] {
+      return connections_[1 - rank_].poll(num_completions, work_completions);
+    }
+    return poll(connections_, num_completions, work_completions);
+  }
+
   void send_to(int sz, int rank, int buff) {
     connections_[rank].post_send(
         send_buffer(sz, buff), SEND_WR << 16 | buff << 8 | rank);
@@ -635,6 +649,11 @@ class MeshImpl {
   void post_send_all(int sz, int buff) {
     auto& b = send_buffer(sz, buff);
     int wr_id = SEND_WR << 16 | buff << 8;
+    if (size_ == 2) [[likely]] {
+      const int peer = 1 - rank_;
+      connections_[peer].post_send(b, wr_id | peer);
+      return;
+    }
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
@@ -646,6 +665,11 @@ class MeshImpl {
   void post_recv_all(int sz, int buff) {
     int b = sz * NUM_BUFFERS * size_ + buff * size_;
     int wr_id = RECV_WR << 16 | buff << 8;
+    if (size_ == 2) [[likely]] {
+      const int peer = 1 - rank_;
+      connections_[peer].post_recv(buffers_[b + peer], wr_id | peer);
+      return;
+    }
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
@@ -678,6 +702,10 @@ class MeshImpl {
   }
 
   void scatter_post_send_all(int sz, int buff) {
+    if (size_ == 2) [[likely]] {
+      scatter_send_to(sz, 1 - rank_, buff);
+      return;
+    }
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
@@ -687,6 +715,10 @@ class MeshImpl {
   }
 
   void scatter_post_recv_all(int sz, int buff) {
+    if (size_ == 2) [[likely]] {
+      scatter_recv_from(sz, 1 - rank_, buff);
+      return;
+    }
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;

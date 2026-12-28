@@ -110,6 +110,8 @@ SharedBuffer::SharedBuffer(size_t num_bytes)
 SharedBuffer::SharedBuffer(SharedBuffer&& b) : data_(nullptr), num_bytes_(0) {
   std::swap(data_, b.data_);
   std::swap(num_bytes_, b.num_bytes_);
+  std::swap(primary_pd_, b.primary_pd_);
+  std::swap(primary_lkey_, b.primary_lkey_);
   std::swap(memory_regions_, b.memory_regions_);
 }
 
@@ -140,6 +142,10 @@ void SharedBuffer::register_to_protection_domain(ibv_pd* protection_domain) {
 
   try {
     memory_regions_.emplace(protection_domain, mr);
+    if (primary_pd_ == nullptr) {
+      primary_pd_ = protection_domain;
+      primary_lkey_ = mr->lkey;
+    }
   } catch (...) {
     ibv().dereg_mr(mr);
     throw;

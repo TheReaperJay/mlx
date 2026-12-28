@@ -209,6 +209,10 @@ class SharedBuffer {
   }
 
   uint32_t local_key(ibv_pd* protection_domain) const {
+    if (protection_domain != nullptr && protection_domain == primary_pd_)
+        [[likely]] {
+      return primary_lkey_;
+    }
     return memory_regions_.at(protection_domain)->lkey;
   }
 
@@ -238,6 +242,8 @@ class SharedBuffer {
  private:
   void* data_;
   size_t num_bytes_;
+  ibv_pd* primary_pd_{nullptr};
+  uint32_t primary_lkey_{0};
   std::unordered_map<ibv_pd*, ibv_mr*> memory_regions_;
 };
 
@@ -383,16 +389,17 @@ struct Connection {
   }
 
   void check_completions(std::span<const ibv_wc> wcs) const {
-    const auto& worst = *std::ranges::min_element(wcs, {}, severity);
-    if (worst.status == IBV_WC_SUCCESS) {
-      return;
+    for (const auto& wc : wcs) {
+      if (wc.status != IBV_WC_SUCCESS) [[unlikely]] {
+        const auto& worst = *std::ranges::min_element(wcs, {}, severity);
+        std::ostringstream msg;
+        msg << "Work completion failed with status "
+            << static_cast<int>(worst.status) << " (qp " << worst.qp_num
+            << ", wr_id " << worst.wr_id << ", opcode "
+            << static_cast<int>(worst.opcode) << ")";
+        fail(msg.str());
+      }
     }
-    std::ostringstream msg;
-    msg << "Work completion failed with status "
-        << static_cast<int>(worst.status) << " (qp " << worst.qp_num
-        << ", wr_id " << worst.wr_id << ", opcode "
-        << static_cast<int>(worst.opcode) << ")";
-    fail(msg.str());
   }
 
   void check_stalled() const;

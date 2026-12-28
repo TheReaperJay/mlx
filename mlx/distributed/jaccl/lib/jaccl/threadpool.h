@@ -126,7 +126,7 @@ class ThreadPool {
   }
 
  private:
-  static constexpr std::chrono::microseconds SPIN_TIMEOUT{500};
+  static constexpr std::chrono::microseconds SPIN_TIMEOUT{5000};
 
   struct alignas(64) Worker {
     std::atomic<uint64_t> epoch{0};

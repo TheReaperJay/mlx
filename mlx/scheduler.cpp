@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <future>
 #include <thread>
 
@@ -58,6 +59,7 @@ struct StreamThread {
   std::condition_variable cond;
   std::atomic<uint32_t> pending{0};
   std::atomic<bool> stopping{false};
+  bool parked{false};
   bool stop;
   std::thread thread;
   Error error;
@@ -75,35 +77,48 @@ struct StreamThread {
   }
 
   void thread_fn() {
-    static constexpr int kSpinIters = 2048;
+    static constexpr std::chrono::microseconds kSpinTimeout{5000};
+    std::queue<std::function<void()>> local_q;
     while (true) {
       if (pending.load(std::memory_order_acquire) == 0 &&
           !stopping.load(std::memory_order_acquire)) {
-        for (int spin = 0; spin < kSpinIters; ++spin) {
-          if (pending.load(std::memory_order_acquire) != 0 ||
-              stopping.load(std::memory_order_acquire)) {
-            break;
-          }
+        const auto spin_start = std::chrono::steady_clock::now();
+        uint32_t iters = 0;
+        while (pending.load(std::memory_order_acquire) == 0 &&
+               !stopping.load(std::memory_order_acquire)) {
 #if defined(__aarch64__) || defined(_M_ARM64)
           asm volatile("yield" ::: "memory");
 #elif defined(__x86_64__) || defined(_M_X64)
           __builtin_ia32_pause();
+#else
+          std::this_thread::yield();
 #endif
+          if ((++iters & 0xFFu) == 0u &&
+              std::chrono::steady_clock::now() - spin_start >= kSpinTimeout) {
+            break;
+          }
         }
       }
-      std::function<void()> task;
       {
         std::unique_lock<std::mutex> lk(mtx);
-        cond.wait(lk, [this] { return !this->q.empty() || this->stop; });
+        if (q.empty() && !stop) {
+          parked = true;
+          cond.wait(lk, [this] { return !this->q.empty() || this->stop; });
+          parked = false;
+        }
         if (q.empty() && stop) {
           return;
         }
-        task = std::move(q.front());
-        q.pop();
-        pending.fetch_sub(1, std::memory_order_release);
+        local_q.swap(q);
+        pending.fetch_sub(
+            static_cast<uint32_t>(local_q.size()), std::memory_order_release);
       }
 
-      task();
+      while (!local_q.empty()) {
+        auto task = std::move(local_q.front());
+        local_q.pop();
+        task();
+      }
     }
   }
 
@@ -111,6 +126,7 @@ struct StreamThread {
     if (is_main_thread()) {
       error.check();
     }
+    bool notify = false;
     {
       std::lock_guard<std::mutex> lk(mtx);
       if (stop) {
@@ -119,8 +135,11 @@ struct StreamThread {
       }
       q.emplace(std::move(f));
       pending.fetch_add(1, std::memory_order_release);
+      notify = parked;
     }
-    cond.notify_one();
+    if (notify) {
+      cond.notify_one();
+    }
   }
 };
 
