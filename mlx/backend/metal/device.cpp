@@ -486,13 +486,7 @@ void CommandEncoder::dispatch_threads(
 }
 
 void CommandEncoder::barrier() {
-  if (!encoder_) {
-    return;
-  }
-  encoder_->memoryBarrier(MTL::BarrierScopeBuffers);
-  needs_barrier_ = false;
-  prev_inputs_.clear();
-  prev_outputs_.clear();
+  get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
 }
 
 void CommandEncoder::end_encoding(bool wait_in_flight) {

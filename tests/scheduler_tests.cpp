@@ -426,7 +426,7 @@ TEST_CASE("test fast synch cross device sub-16B slice and multi-hop pipeline") {
 
   // Multi-hop GPU -> CPU -> GPU chains across 1, 2, 17, 92, and 100 hops
   // (exercises per-hop cross-device CommandBuffer commits, PR #4689 encoder-
-  // isolated Fence::wait spin-waits, 64-slot done_ring wrap, and both GPU
+  // isolated Fence::wait spin-waits with pre-load system fences, and both GPU
   // and CPU terminal outputs under async_eval and synchronous eval).
   array one_gpu = full({1024}, 1.0f, float32, gs);
   array two_cpu = full({1024}, 2.0f, float32, cs);
