@@ -79,13 +79,12 @@ struct FusedCoherentFenceParams {
           &done_ring[params.ring_slot],
           1u,
           metal::memory_order_acq_rel,
-          metal::thread_scope_device);
+          metal::mem_flags::mem_device);
       if (done + 1u == params.num_groups) {
         metal::atomic_store_explicit(
             &done_ring[params.ring_slot],
             0u,
-            metal::memory_order_relaxed,
-            metal::thread_scope_device);
+            metal::memory_order_relaxed);
         metal::atomic_thread_fence(
             metal::mem_flags::mem_device,
             metal::memory_order_seq_cst,
