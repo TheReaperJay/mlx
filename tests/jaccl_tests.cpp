@@ -1264,3 +1264,37 @@ TEST_CASE("test jaccl path_mtu negotiation, symmetric fallback, and wr info") {
     CHECK(contains(send_err, "len 8192"));
   }
 }
+
+TEST_CASE("test jaccl select_active_wires 64k inline floor and 16k dynamic scaling") {
+  CHECK_EQ(jaccl::DEFAULT_MIN_BYTES_PER_WIRE, size_t{16384});
+  CHECK_EQ(jaccl::DEFAULT_MULTI_WIRE_MIN_BYTES, size_t{65536});
+
+  // Sub-64 KiB decode/verify payloads (10-61 KiB) stay on 1 wire inline across 1..8 cables.
+  for (int max_w : {1, 2, 4, 6, 8}) {
+    for (size_t small_b :
+         {size_t{4096},
+          size_t{10240},
+          size_t{20480},
+          size_t{51200},
+          size_t{61440},
+          size_t{65535}}) {
+      CHECK_EQ(jaccl::select_active_wires(small_b, max_w, 1024), 1);
+    }
+  }
+
+  // >= 64 KiB payloads scale dynamically across 1..N physical Thunderbolt cables at 16 KiB/wire.
+  CHECK_EQ(jaccl::select_active_wires(65536, 1, 1024), 1);
+  CHECK_EQ(jaccl::select_active_wires(65536, 2, 1024), 2);
+  CHECK_EQ(jaccl::select_active_wires(65536, 4, 1024), 4);
+  CHECK_EQ(jaccl::select_active_wires(65536, 6, 1024), 4);
+  CHECK_EQ(jaccl::select_active_wires(81920, 6, 1024), 5);
+  CHECK_EQ(jaccl::select_active_wires(98304, 6, 1024), 6);
+  CHECK_EQ(jaccl::select_active_wires(163840, 4, 1024), 4);
+  CHECK_EQ(jaccl::select_active_wires(163840, 6, 1024), 6);
+  CHECK_EQ(jaccl::select_active_wires(327680, 4, 1024), 4);
+  CHECK_EQ(jaccl::select_active_wires(41943040, 6, 1024), 6);
+
+  // Logical unit cap (`max_units`, e.g. total RDMA frames) clamps active wires cleanly.
+  CHECK_EQ(jaccl::select_active_wires(163840, 4, 2), 2);
+  CHECK_EQ(jaccl::select_active_wires(163840, 4, 1), 1);
+}

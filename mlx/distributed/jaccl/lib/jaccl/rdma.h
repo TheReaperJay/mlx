@@ -75,15 +75,28 @@ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
 
 namespace jaccl {
 
+// Empirically calibrated 2x Apple Silicon M5 Ultra Thunderbolt 5 RDMA thresholds:
+// - Collectives < 64 KiB (16 frames, e.g. B=1..2 decode/verify 10-51 KiB) run on 1 wire inline on
+//   the caller thread (`dispatch_wires(..., 1, fn)`), avoiding 3x macOS ThreadPool condvar park /
+//   wakeup round-trips across 86 inter-layer hops (~500+ us GPU compute gap > 500 us spin window).
+// - Collectives >= 64 KiB scale dynamically across 1..N physical Thunderbolt cables at 16 KiB
+//   (4 RDMA frames) minimum payload per active wire (2 cables -> 2w, 4 cables -> 4w at 64 KiB,
+//   6 cables -> 5w at 80 KiB / 6w at >= 96 KiB) with zero hardcoded 4-wire cliffs.
+constexpr size_t DEFAULT_MIN_BYTES_PER_WIRE =
+    4 * static_cast<size_t>(FRAME_SIZE);
+constexpr size_t DEFAULT_MULTI_WIRE_MIN_BYTES =
+    16 * static_cast<size_t>(FRAME_SIZE);
+
 inline size_t min_bytes_per_wire() {
   static const size_t per_wire = []() -> size_t {
     if (const char* env = std::getenv("JACCL_MIN_BYTES_PER_WIRE")) {
-      long long val = std::atoll(env);
-      if (val > 0) {
+      char* end = nullptr;
+      long long val = std::strtoll(env, &end, 10);
+      if (end != env && val > 0) {
         return static_cast<size_t>(val);
       }
     }
-    return static_cast<size_t>(FRAME_SIZE);
+    return DEFAULT_MIN_BYTES_PER_WIRE;
   }();
   return per_wire;
 }
@@ -91,20 +104,21 @@ inline size_t min_bytes_per_wire() {
 inline size_t multi_wire_min_total_bytes_override() {
   static const size_t total_min = []() -> size_t {
     if (const char* env = std::getenv("JACCL_MULTI_WIRE_MIN_BYTES")) {
-      long long val = std::atoll(env);
-      if (val > 0) {
+      char* end = nullptr;
+      long long val = std::strtoll(env, &end, 10);
+      if (end != env && val >= 0) {
         return static_cast<size_t>(val);
       }
     }
-    return 0;
+    return DEFAULT_MULTI_WIRE_MIN_BYTES;
   }();
   return total_min;
 }
 
-// Dynamically select active wire count in [1, max_wires] so every active wire
-// transfers at least one full RDMA frame (FRAME_SIZE = 4096B by default) and at
-// least one logical unit (`max_units`), scaling continuously across 1..N
-// physical Thunderbolt cables with zero hardcoded 4-wire cliffs.
+// Dynamically select active wire count in [1, max_wires] honoring the 64 KiB
+// 1-wire inline floor (`DEFAULT_MULTI_WIRE_MIN_BYTES`), 16 KiB minimum payload
+// per active wire (`DEFAULT_MIN_BYTES_PER_WIRE`), and `max_units`, scaling
+// continuously across 1..N physical Thunderbolt cables.
 inline int select_active_wires(
     size_t wire_bytes,
     int max_wires,
